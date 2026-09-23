@@ -321,6 +321,51 @@
         };
 
         /**
+         * Lê um arquivo como data URL (base64)
+         */
+        const readAsDataURL = (file) => new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(new Error('Não foi possível ler o arquivo.'));
+            reader.readAsDataURL(file);
+        });
+
+        /**
+         * Reduz e comprime uma imagem para JPEG, pois o Firestore aceita no máximo 1 MB por documento.
+         * square = true recorta no centro em formato quadrado (foto de perfil).
+         */
+        const compressImage = (file, { maxSize = 1280, quality = 0.75, square = false } = {}) => new Promise((resolve, reject) => {
+            const url = URL.createObjectURL(file);
+            const img = new Image();
+            img.onload = () => {
+                URL.revokeObjectURL(url);
+                let sx = 0, sy = 0, sw = img.naturalWidth, sh = img.naturalHeight;
+                if (square) {
+                    const side = Math.min(sw, sh);
+                    sx = (sw - side) / 2; sy = (sh - side) / 2; sw = sh = side;
+                }
+                const scale = Math.min(1, maxSize / Math.max(sw, sh));
+                const canvas = document.createElement('canvas');
+                canvas.width = Math.round(sw * scale);
+                canvas.height = Math.round(sh * scale);
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#fff'; // fundo branco para PNG com transparência
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+                resolve(canvas.toDataURL('image/jpeg', quality));
+            };
+            img.onerror = () => {
+                URL.revokeObjectURL(url);
+                reject(new Error('Formato de imagem não suportado. Use JPG ou PNG.'));
+            };
+            img.src = url;
+        });
+
+        // Tamanho aproximado em bytes de um data URL base64
+        const dataUrlBytes = (dataUrl) => Math.ceil((dataUrl.length - dataUrl.indexOf(',') - 1) * 3 / 4);
+        const MAX_FIRESTORE_FILE = 900 * 1024;
+
+        /**
          * Componente de Avatar reutilizável
          */
         const Avatar = ({ src, size = 'md' }) => {
@@ -710,36 +755,43 @@ const handleAttachFile = async (e, transactionId) => {
         const file = event.target.files[0];
         if (!file) return;
         
-        // Verificar tamanho do arquivo (max 5MB)
-        if (file.size > 5 * 1024 * 1024) {
-            alert('Arquivo muito grande! Tamanho máximo: 5MB');
-            return;
-        }
-        
         setUploadingFile(transactionId);
-        
+
         try {
-            const reader = new FileReader();
-            reader.onloadend = async () => {
-                const base64Data = reader.result;
-                
-                // Salvar no Firestore
-                await updateDoc(doc(db, "transactions", transactionId), {
-                    attachment: base64Data,
-                    attachmentName: file.name,
-                    attachmentType: file.type,
-                    attachmentSize: file.size,
-                    attachedAt: serverTimestamp()
-                });
-                
-                playMoneySfx();
-                alert('Comprovante anexado com sucesso!');
-            };
+            const isImage = file.type.startsWith('image/');
+            // Imagens são reduzidas; PDFs vão como estão (limite do Firestore: ~1 MB por registro)
+            let base64Data;
+            if (isImage) {
+                // Vai reduzindo até caber no limite
+                for (const [maxSize, quality] of [[1600, 0.7], [1280, 0.6], [1024, 0.5], [800, 0.45], [600, 0.4]]) {
+                    base64Data = await compressImage(file, { maxSize, quality });
+                    if (dataUrlBytes(base64Data) <= MAX_FIRESTORE_FILE) break;
+                }
+            } else {
+                base64Data = await readAsDataURL(file);
+            }
             
-            reader.readAsDataURL(file);
+            if (dataUrlBytes(base64Data) > MAX_FIRESTORE_FILE) {
+                alert(isImage
+                    ? 'Não foi possível reduzir esta imagem o suficiente. Tente um print do comprovante.'
+                    : 'PDF muito grande! O limite é 900 KB. Envie uma foto/print do comprovante.');
+                return;
+            }
+
+            // Salvar no Firestore
+            await updateDoc(doc(db, "transactions", transactionId), {
+                attachment: base64Data,
+                attachmentName: file.name,
+                attachmentType: isImage ? 'image/jpeg' : file.type,
+                attachmentSize: dataUrlBytes(base64Data),
+                attachedAt: serverTimestamp()
+            });
+
+            playMoneySfx();
+            alert('Comprovante anexado com sucesso!');
         } catch (err) {
             console.error('Erro ao anexar arquivo:', err);
-            alert('Erro ao anexar arquivo. Tente novamente.');
+            alert(err.message?.startsWith('Formato') ? err.message : 'Erro ao anexar arquivo. Tente novamente.');
         } finally {
             setUploadingFile(null);
         }
@@ -1235,15 +1287,24 @@ IMPORTANTE: Seja ESPECÍFICO, use os números reais, cite as categorias detectad
             /**
              * Upload de foto de perfil (conversão para base64)
              */
-            const handlePhotoUpload = (e, target) => {
+            const handlePhotoUpload = async (e, target) => {
                 const file = e.target.files[0];
+                e.target.value = ''; // permite escolher a mesma foto de novo
                 if (!file) return;
-                const reader = new FileReader();
-                reader.onloadend = () => {
-                    if (target === 'principal') setProfilePhoto(reader.result);
-                    else setSecondaryPhoto(reader.result);
-                };
-                reader.readAsDataURL(file);
+                try {
+                    // Foto de perfil: quadrada, 400px, poucos KB
+                    const photo = await compressImage(file, { maxSize: 400, quality: 0.8, square: true });
+                    if (target === 'principal') setProfilePhoto(photo);
+                    else setSecondaryPhoto(photo);
+                    // Salva na hora para a foto não se perder
+                    await setDoc(doc(db, "users", user.id), {
+                        [target === 'principal' ? 'photoURL' : 'secondaryPhotoURL']: photo,
+                        updatedAt: serverTimestamp()
+                    }, { merge: true });
+                } catch (err) {
+                    console.error('Erro ao carregar foto:', err);
+                    alert(err.message?.startsWith('Formato') ? err.message : 'Erro ao carregar a foto. Tente outra imagem.');
+                }
             };
 
             /**

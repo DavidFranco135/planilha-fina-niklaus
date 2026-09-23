@@ -243,6 +243,76 @@
         trashSound.volume = 0.3; // Volume reduzido para o som de exclusão
 
         /**
+         * Converte texto digitado em número, aceitando formato brasileiro.
+         * "2.269,00" → 2269 | "2269,5" → 2269.5 | "2.269" → 2269 | "24.99" → 24.99
+         */
+        const parseMoney = (value) => {
+            if (typeof value === 'number') return value;
+            let s = String(value || '').replace(/[^\d.,-]/g, '');
+            if (!s) return 0;
+            if (s.includes(',')) {
+                // Vírgula é o separador decimal; pontos são milhar
+                s = s.replace(/\./g, '').replace(',', '.');
+            } else if (/^-?\d{1,3}(\.\d{3})+$/.test(s)) {
+                // Só pontos em grupos de 3 dígitos → separador de milhar
+                s = s.replace(/\./g, '');
+            }
+            return parseFloat(s) || 0;
+        };
+
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+        const fmtMoney = (n, digits = 2) => (Number(n) || 0).toLocaleString('pt-BR', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+
+        /**
+         * Divide um total em N parcelas em centavos; a última parcela absorve a diferença de arredondamento.
+         */
+        const splitInstallments = (total, count) => {
+            const cents = Math.round(total * 100);
+            const base = Math.floor(cents / count);
+            return Array.from({ length: count }, (_, i) => (i === count - 1 ? cents - base * (count - 1) : base) / 100);
+        };
+
+        /**
+         * Soma meses a uma data sem "pular" mês (ex.: 31/01 + 1 mês → 28/02, e não 03/03)
+         */
+        const addMonthsSafe = (date, months) => {
+            const d = new Date(date);
+            const day = d.getDate();
+            d.setDate(1);
+            d.setMonth(d.getMonth() + months);
+            const lastDay = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+            d.setDate(Math.min(day, lastDay));
+            return d;
+        };
+
+        /**
+         * Ordena transações pela data (mais recente primeiro); parcelas da mesma compra ficam em sequência.
+         */
+        const sortTransactions = (list) => [...list].sort((a, b) => {
+            const da = (a.date || '').split('T')[0];
+            const dbb = (b.date || '').split('T')[0];
+            if (da !== dbb) return da < dbb ? 1 : -1;
+            const ia = a.currentInstallment || 0, ib = b.currentInstallment || 0;
+            if (ia !== ib) return ib - ia;
+            return (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0);
+        });
+
+        /**
+         * Identifica as parcelas que pertencem à mesma compra
+         */
+        const sameInstallmentGroup = (a, b) => {
+            if (!a.totalInstallments || !b.totalInstallments) return false;
+            if (a.groupId || b.groupId) return a.groupId === b.groupId;
+            return a.description === b.description
+                && a.totalInstallments === b.totalInstallments
+                && a.totalValue === b.totalValue
+                && a.method === b.method
+                && !!a.isSecondary === !!b.isSecondary
+                && (a.createdAt?.seconds || 0) === (b.createdAt?.seconds || 0);
+        };
+
+        /**
          * Componente de Avatar reutilizável
          */
         const Avatar = ({ src, size = 'md' }) => {
@@ -449,9 +519,7 @@ const [uploadingFile, setUploadingFile] = useState(null);
   const qTx = query(collection(db, "transactions"), where("userId", "==", sid));
   const unsubTx = onSnapshot(qTx, (s) => {
     const docs = s.docs.map(d => ({ id: d.id, ...d.data() }));
-    setTransactions(
-      docs.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0))
-    );
+    setTransactions(sortTransactions(docs));
     setLoading(false);
   });
 
@@ -784,9 +852,11 @@ const removeAttachment = async (e, transactionId) => {
             // Funções de abertura de modais de edição/criação
             const openEdit = (tx) => {
                 setEditingId(tx.id);
-                setNewTx({ 
-                    ...tx, 
-                    amount: (tx.amount || 0).toString().replace('.', ','),
+                setNewTx({
+                    ...tx,
+                    amount: fmtMoney(tx.amount),
+                    editTotalValue: tx.totalInstallments ? fmtMoney(tx.totalValue) : '',
+                    applyToGroup: !!tx.totalInstallments,
                     date: tx.date ? tx.date.split('T')[0] : new Date().toISOString().split('T')[0]
                 });
                 setShowModal(true);
@@ -808,31 +878,60 @@ const removeAttachment = async (e, transactionId) => {
              */
             const saveTransaction = async (e) => {
                 e.preventDefault();
-                const totalAmountInput = parseFloat(newTx.amount.toString().replace(',', '.')) || 0;
+                const { editTotalValue, applyToGroup, id: _id, ...txData } = newTx;
+                const totalAmountInput = round2(parseMoney(newTx.amount));
                 const instCount = parseInt(newTx.installments) || 1;
+                if (totalAmountInput <= 0) { alert("Informe um valor válido."); return; }
                 try {
                     if (editingId) {
-                        // Edição simples
-                        await updateDoc(doc(db, "transactions", editingId), { 
-                            ...newTx, amount: totalAmountInput, 
-                            date: new Date(newTx.date + "T12:00:00").toISOString() 
-                        });
+                        const original = transactions.find(t => t.id === editingId);
+                        if (original?.totalInstallments > 1 && applyToGroup) {
+                            // Edição de compra parcelada: recalcula todas as parcelas a partir do valor total
+                            const newTotal = round2(parseMoney(editTotalValue));
+                            if (newTotal <= 0) { alert("Informe o valor total da compra."); return; }
+                            const group = transactions.filter(t => t.id === editingId || sameInstallmentGroup(t, original));
+                            const values = splitInstallments(newTotal, original.totalInstallments);
+                            const groupId = original.groupId || editingId;
+                            const batch = writeBatch(db);
+                            group.forEach(t => {
+                                const shared = {
+                                    description: txData.description,
+                                    method: txData.method,
+                                    type: txData.type,
+                                    totalValue: newTotal,
+                                    amount: values[(t.currentInstallment || 1) - 1] ?? values[0],
+                                    groupId
+                                };
+                                const own = t.id === editingId
+                                    ? { isPaid: txData.isPaid, date: new Date(txData.date + "T12:00:00").toISOString() }
+                                    : {};
+                                batch.update(doc(db, "transactions", t.id), { ...shared, ...own });
+                            });
+                            await batch.commit();
+                        } else {
+                            // Edição simples (apenas este registro)
+                            await updateDoc(doc(db, "transactions", editingId), {
+                                ...txData, amount: totalAmountInput,
+                                date: new Date(txData.date + "T12:00:00").toISOString()
+                            });
+                        }
                     } else if (instCount > 1 && newTx.method === 'CREDITO' && newTx.type === 'EXPENSE') {
                         // Lógica de Parcelamento (Cria múltiplos registros em batch)
                         const batch = writeBatch(db);
-                        const baseDate = new Date(newTx.date + "T12:00:00");
-                        const installmentValue = totalAmountInput / instCount;
-                        
+                        const baseDate = new Date(txData.date + "T12:00:00");
+                        const values = splitInstallments(totalAmountInput, instCount);
+                        const groupId = doc(collection(db, "transactions")).id;
+
                         for (let i = 0; i < instCount; i++) {
-                            const pDate = new Date(baseDate);
-                            pDate.setMonth(baseDate.getMonth() + i);
+                            const pDate = addMonthsSafe(baseDate, i);
                             const newDocRef = doc(collection(db, "transactions"));
                             batch.set(newDocRef, {
-                                ...newTx,
-                                amount: installmentValue,
+                                ...txData,
+                                amount: values[i],
                                 totalValue: totalAmountInput,
                                 currentInstallment: i + 1,
                                 totalInstallments: instCount,
+                                groupId,
                                 date: pDate.toISOString(),
                                 userId: user.id,
                                 installments: 1,
@@ -843,8 +942,8 @@ const removeAttachment = async (e, transactionId) => {
                         playMoneySfx();
                     } else {
                         // Cadastro simples de transação
-                        await addDoc(collection(db, "transactions"), { 
-                            ...newTx, amount: totalAmountInput, 
+                        await addDoc(collection(db, "transactions"), {
+                            ...txData, amount: totalAmountInput,
                             date: new Date(newTx.date + "T12:00:00").toISOString(), 
                             userId: user.id,
                             createdAt: serverTimestamp()
@@ -910,7 +1009,7 @@ const generateAIAdvice = async () => {
         
         // Análise de parcelamentos
         const installmentExpenses = expenseTransactions.filter(t => t.totalInstallments > 1);
-        const totalInstallmentValue = installmentExpenses.reduce((sum, t) => sum + (t.totalValue || 0), 0);
+        const totalInstallmentValue = installmentExpenses.reduce((sum, t) => sum + (parseFloat(t.amount) || 0), 0);
         
         // Maior gasto
         const biggestExpense = expenseTransactions.length > 0 
@@ -934,9 +1033,9 @@ const generateAIAdvice = async () => {
 DADOS FINANCEIROS DETALHADOS:
 
 RESUMO GERAL:
-- Entradas: R$ ${totals.inc.toLocaleString('pt-BR', {minimumFractionDigits: 2})}
-- Saídas: R$ ${totals.exp.toLocaleString('pt-BR', {minimumFractionDigits: 2})}
-- Saldo: R$ ${totals.bal.toLocaleString('pt-BR', {minimumFractionDigits: 2})}
+- Entradas: R$ ${totals.inc.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+- Saídas: R$ ${totals.exp.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+- Saldo: R$ ${totals.bal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
 - Total de transações: ${totalTransactions}
 
 COMPARAÇÃO COM MÊS ANTERIOR:
@@ -949,18 +1048,18 @@ ANÁLISE DE PAGAMENTOS:
 - Uso de Débito: ${debitUsage} transações
 
 CATEGORIAS DETECTADAS:
-- Gastos com Alimentação: ${foodExpenses.length} transações (R$ ${foodTotal.toLocaleString('pt-BR', {minimumFractionDigits: 2})})
-- Gastos com Transporte: ${transportExpenses.length} transações (R$ ${transportTotal.toLocaleString('pt-BR', {minimumFractionDigits: 2})})
-- Assinaturas e Serviços: ${subscriptionExpenses.length} transações (R$ ${subscriptionTotal.toLocaleString('pt-BR', {minimumFractionDigits: 2})})
+- Gastos com Alimentação: ${foodExpenses.length} transações (R$ ${foodTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
+- Gastos com Transporte: ${transportExpenses.length} transações (R$ ${transportTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
+- Assinaturas e Serviços: ${subscriptionExpenses.length} transações (R$ ${subscriptionTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
 
 PARCELAMENTOS:
-- Total em parcelamentos: R$ ${totalInstallmentValue.toLocaleString('pt-BR', {minimumFractionDigits: 2})}
+- Total em parcelamentos: R$ ${totalInstallmentValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
 - Quantidade de compras parceladas: ${installmentExpenses.length}
 
-${biggestExpense ? `MAIOR GASTO DO PERÍODO: ${biggestExpense.description} - R$ ${biggestExpense.amount.toLocaleString('pt-BR', {minimumFractionDigits: 2})}` : ''}
+${biggestExpense ? `MAIOR GASTO DO PERÍODO: ${biggestExpense.description} - R$ ${biggestExpense.amount.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : ''}
 
 ÚLTIMAS 5 TRANSAÇÕES:
-${currentTransactions.slice(0, 5).map((t, i) => `${i+1}. ${t.description} - R$ ${t.amount.toLocaleString('pt-BR', {minimumFractionDigits: 2})} (${t.type === 'INCOME' ? 'Entrada' : 'Saída'})`).join('\n')}
+${currentTransactions.slice(0, 5).map((t, i) => `${i+1}. ${t.description} - R$ ${t.amount.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${t.type === 'INCOME' ? 'Entrada' : 'Saída'})`).join('\n')}
 
 INSTRUÇÕES PARA NIKLAUS:
 1. Cumprimente ${profileName || 'o usuário'} de forma descontraída
@@ -1008,7 +1107,7 @@ IMPORTANTE: Seja ESPECÍFICO, use os números reais, cite as categorias detectad
         const offlineTips = [];
         
         if (totals.bal < 0) {
-            offlineTips.push(`Atenção! Seu saldo está negativo (R$ ${Math.abs(totals.bal).toLocaleString('pt-BR')}). Priorize reduzir despesas essenciais.`);
+            offlineTips.push(`Atenção! Seu saldo está negativo (R$ ${Math.abs(totals.bal).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}). Priorize reduzir despesas essenciais.`);
         }
         
         if (channelAnalysis.CREDITO && channelAnalysis.CREDITO.exp > totals.exp * 0.5) {
@@ -1348,10 +1447,10 @@ const automaticTips = useMemo(() => {
                 
                 const rows = currentTransactions.map(t => [
                     new Date(t.date).toLocaleDateString('pt-BR'), 
-                    t.description + (t.totalInstallments ? ` (${t.currentInstallment}/${t.totalInstallments} - Total R$ ${(t.totalValue || 0).toLocaleString('pt-BR', {minimumFractionDigits: 2})})` : ''), 
+                    t.description + (t.totalInstallments ? ` (${t.currentInstallment}/${t.totalInstallments} - Total R$ ${(t.totalValue || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})` : ''), 
                     t.method || '-', 
                     t.isPaid ? 'Sim' : 'Não',
-                    `R$ ${(t.amount || 0).toLocaleString('pt-BR', {minimumFractionDigits: 2})}`
+                    `R$ ${(t.amount || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
                 ]);
                 
                 docPDF.autoTable({ 
@@ -1363,9 +1462,9 @@ const automaticTips = useMemo(() => {
                 });
 
                 const finalY = docPDF.lastAutoTable.finalY + 10;
-                docPDF.text(`Total Entradas: R$ ${totals.inc.toLocaleString('pt-BR')}`, 14, finalY);
-                docPDF.text(`Total Saídas: R$ ${totals.exp.toLocaleString('pt-BR')}`, 14, finalY + 5);
-                docPDF.text(`Saldo do Período: R$ ${totals.bal.toLocaleString('pt-BR')}`, 14, finalY + 10);
+                docPDF.text(`Total Entradas: R$ ${totals.inc.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, 14, finalY);
+                docPDF.text(`Total Saídas: R$ ${totals.exp.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, 14, finalY + 5);
+                docPDF.text(`Saldo do Período: R$ ${totals.bal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, 14, finalY + 10);
                 
                 docPDF.save(`financas-${title}-${new Date().getTime()}.pdf`);
             };
@@ -1553,7 +1652,7 @@ const automaticTips = useMemo(() => {
                                         beginAtZero: true,
                                         ticks: { 
                                             color: '#64748b',
-                                            callback: value => 'R$ ' + value.toLocaleString('pt-BR', {minimumFractionDigits: 0})
+                                            callback: value => 'R$ ' + value.toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 0 })
                                         },
                                         grid: { color: '#1e293b' }
                                     },
@@ -1572,7 +1671,7 @@ const automaticTips = useMemo(() => {
                                         padding: 12,
                                         cornerRadius: 12,
                                         callbacks: {
-                                            label: ctx => `${ctx.dataset.label}: R$ ${ctx.parsed.y.toLocaleString('pt-BR', {minimumFractionDigits: 2})}`
+                                            label: ctx => `${ctx.dataset.label}: R$ ${ctx.parsed.y.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
                                         }
                                     }
                                 }
@@ -1627,7 +1726,7 @@ const automaticTips = useMemo(() => {
                                             label: ctx => {
                                                 const total = ctx.dataset.data.reduce((a, b) => a + b, 0);
                                                 const percent = ((ctx.parsed / total) * 100).toFixed(1);
-                                                return `${ctx.label}: R$ ${ctx.parsed.toLocaleString('pt-BR', {minimumFractionDigits: 2})} (${percent}%)`;
+                                                return `${ctx.label}: R$ ${ctx.parsed.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${percent}%)`;
                                             }
                                         }
                                     }
@@ -1710,9 +1809,9 @@ const automaticTips = useMemo(() => {
                                     <div className="grid grid-cols-2 gap-3">
                                         <div className="space-y-1">
                                             <label className="text-[10px] font-bold text-slate-500 uppercase ml-1">
-                                                ${(newTx.method === 'CREDITO' && newTx.type === 'EXPENSE') ? 'Valor Total' : 'Valor'}
+                                                ${newTx.totalInstallments ? 'Valor da Parcela' : ((newTx.method === 'CREDITO' && newTx.type === 'EXPENSE' && !editingId) ? 'Valor Total' : 'Valor')}
                                             </label>
-                                            <input type="text" required placeholder="0,00" className="w-full p-3 bg-slate-800 border-0 rounded-xl ring-1 ring-slate-700" value=${newTx.amount} onInput=${e => setNewTx({...newTx, amount: e.target.value})} />
+                                            <input type="text" inputMode="decimal" required placeholder="0,00" disabled=${!!(newTx.totalInstallments && newTx.applyToGroup)} className="w-full p-3 bg-slate-800 border-0 rounded-xl ring-1 ring-slate-700 disabled:opacity-40" value=${newTx.amount} onInput=${e => setNewTx({...newTx, amount: e.target.value})} />
                                         </div>
                                         <div className="space-y-1">
                                             <label className="text-[10px] font-bold text-slate-500 uppercase ml-1">Data</label>
@@ -1737,10 +1836,35 @@ const automaticTips = useMemo(() => {
                                             </select>
                                         </div>
                                     </div>
-                                    ${newTx.method === 'CREDITO' && newTx.type === 'EXPENSE' && html`
+                                    ${!editingId && newTx.method === 'CREDITO' && newTx.type === 'EXPENSE' && html`
                                         <div className="space-y-1">
                                             <label className="text-[10px] font-bold text-slate-500 uppercase ml-1">Número de Parcelas</label>
                                             <input type="number" min="1" className="w-full p-3 bg-slate-800 border-0 rounded-xl ring-1 ring-slate-700" value=${newTx.installments} onInput=${e => setNewTx({...newTx, installments: e.target.value})} />
+                                            ${(parseInt(newTx.installments) || 1) > 1 && parseMoney(newTx.amount) > 0 ? html`
+                                                <p className="text-[10px] text-violet-400 font-bold ml-1 mt-1">
+                                                    ${parseInt(newTx.installments)}x de R$ ${fmtMoney(splitInstallments(round2(parseMoney(newTx.amount)), parseInt(newTx.installments))[0])} (total R$ ${fmtMoney(parseMoney(newTx.amount))})
+                                                </p>
+                                            ` : ''}
+                                        </div>
+                                    `}
+                                    ${editingId && newTx.totalInstallments > 1 && html`
+                                        <div className="space-y-3 p-3 bg-violet-500/5 rounded-xl border border-violet-500/20">
+                                            <p className="text-[10px] font-black text-violet-400 uppercase">Parcela ${newTx.currentInstallment}/${newTx.totalInstallments}</p>
+                                            <div className="flex items-center gap-3">
+                                                <input type="checkbox" id="applyGroup" checked=${newTx.applyToGroup} onChange=${e => setNewTx({...newTx, applyToGroup: e.target.checked})} className="w-5 h-5 accent-violet-500" />
+                                                <label htmlFor="applyGroup" className="text-xs font-bold text-slate-300">Recalcular todas as parcelas desta compra</label>
+                                            </div>
+                                            ${newTx.applyToGroup ? html`
+                                                <div className="space-y-1">
+                                                    <label className="text-[10px] font-bold text-slate-500 uppercase ml-1">Valor Total da Compra</label>
+                                                    <input type="text" inputMode="decimal" placeholder="0,00" className="w-full p-3 bg-slate-800 border-0 rounded-xl ring-1 ring-slate-700" value=${newTx.editTotalValue} onInput=${e => setNewTx({...newTx, editTotalValue: e.target.value})} />
+                                                    ${parseMoney(newTx.editTotalValue) > 0 ? html`
+                                                        <p className="text-[10px] text-violet-400 font-bold ml-1">
+                                                            ${newTx.totalInstallments}x de R$ ${fmtMoney(splitInstallments(round2(parseMoney(newTx.editTotalValue)), newTx.totalInstallments)[0])}
+                                                        </p>
+                                                    ` : ''}
+                                                </div>
+                                            ` : ''}
                                         </div>
                                     `}
                                     <div className="flex items-center gap-3 p-3 bg-slate-800/50 rounded-xl border border-slate-700">
@@ -1809,7 +1933,7 @@ const automaticTips = useMemo(() => {
                     </aside>
 
                     <!-- Conteúdo Principal -->
-                    <main className="flex-1 p-4 md:p-10 max-w-7xl mx-auto w-full">
+                    <main className="flex-1 p-4 pb-32 md:p-10 max-w-7xl mx-auto w-full min-w-0">
                         <header className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-8 animate-in relative z-[9999]">
                             <div className="flex items-center gap-4 w-full sm:w-auto">
                                 <${Avatar} src=${currentActivePhoto} size="lg" />
@@ -1959,7 +2083,7 @@ const automaticTips = useMemo(() => {
                                             </p>
                                             <i className="fas fa-arrow-up text-emerald-500 text-xs"></i>
                                         </div>
-                                        <p className=${`text-2xl font-black text-emerald-500 transition-value ${showValues ? '' : 'blur-value'}`}>R$ ${totals.inc.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</p>
+                                        <p className=${`text-2xl font-black text-emerald-500 transition-value ${showValues ? '' : 'blur-value'}`}>R$ ${totals.inc.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
                                     </div>
                                     <div onClick=${() => navigateToExtrato(activeTab === 'secondary', 'EXPENSE')} className="bg-slate-900 p-6 rounded-[2rem] border border-slate-800 cursor-pointer hover:border-rose-500/30 hover:bg-rose-500/5 transition-all group">
                                         <div className="flex items-center justify-between mb-2">
@@ -1968,7 +2092,7 @@ const automaticTips = useMemo(() => {
                                             </p>
                                             <i className="fas fa-arrow-down text-rose-500 text-xs"></i>
                                         </div>
-                                        <p className=${`text-2xl font-black text-rose-500 transition-value ${showValues ? '' : 'blur-value'}`}>R$ ${totals.exp.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</p>
+                                        <p className=${`text-2xl font-black text-rose-500 transition-value ${showValues ? '' : 'blur-value'}`}>R$ ${totals.exp.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
                                     </div>
                                     <div className=${`p-6 rounded-[2rem] shadow-xl transition-all ${totals.bal >= 0 ? 'bg-violet-600 shadow-violet-600/20' : 'bg-rose-600 shadow-rose-600/20'}`}>
                                         <div className="flex items-center justify-between mb-2">
@@ -1977,11 +2101,11 @@ const automaticTips = useMemo(() => {
                                             </p>
                                             <i className="fas fa-wallet text-white/60 text-xs"></i>
                                         </div>
-                                        <p className=${`text-2xl font-black text-white transition-value ${showValues ? '' : 'blur-value'}`}>R$ ${totals.bal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</p>
+                                        <p className=${`text-2xl font-black text-white transition-value ${showValues ? '' : 'blur-value'}`}>R$ ${totals.bal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
                                     </div>
                                 </div>
                                 <div className="bg-slate-900 rounded-[2.5rem] border border-slate-800 overflow-hidden shadow-sm">
-                                    <div className="px-8 py-5 border-b border-slate-800/50 flex justify-between items-center">
+                                    <div className="px-4 sm:px-8 py-4 sm:py-5 border-b border-slate-800/50 flex justify-between items-center gap-3">
                                         <h3 className="text-xs font-black text-white uppercase tracking-wider">
                                             ${(balanceMode === 'ACCUMULATED' && accumStart && accumEnd) ? 'Transações do Período' : (balanceMode === 'ACCUMULATED' ? 'Histórico Geral' : 'Atividades Recentes')}
                                         </h3>
@@ -1989,23 +2113,21 @@ const automaticTips = useMemo(() => {
                                     </div>
                                     <div className="divide-y divide-slate-800/40">
                                         ${currentTransactions.length === 0 ? html`<div className="p-10 text-center text-slate-500 text-xs font-bold uppercase tracking-widest">Nenhuma transação encontrada</div>` : currentTransactions.slice(0, 10).map(t => html`
-                                            <div key=${t.id} className="flex items-center justify-between px-8 py-5 hover:bg-slate-800/20 cursor-pointer transition-colors group" onClick=${() => openEdit(t)}>
-                                                <div className="flex items-center gap-4">
-                                                    <div className=${`w-10 h-10 rounded-xl flex items-center justify-center text-xs shadow-sm ${t.type === 'INCOME' ? 'bg-emerald-500/10 text-emerald-500 border border-emerald-500/10' : 'bg-rose-500/10 text-rose-500 border border-rose-500/10'}`}>
+                                            <div key=${t.id} className="flex items-center justify-between gap-3 px-4 sm:px-8 py-4 sm:py-5 hover:bg-slate-800/20 cursor-pointer transition-colors group" onClick=${() => openEdit(t)}>
+                                                <div className="flex items-center gap-3 sm:gap-4 flex-1 min-w-0">
+                                                    <div className=${`w-9 h-9 sm:w-10 sm:h-10 flex-none rounded-xl flex items-center justify-center text-xs shadow-sm ${t.type === 'INCOME' ? 'bg-emerald-500/10 text-emerald-500 border border-emerald-500/10' : 'bg-rose-500/10 text-rose-500 border border-rose-500/10'}`}>
                                                         <i className=${t.type === 'INCOME' ? 'fas fa-arrow-up' : 'fas fa-arrow-down'}></i>
                                                     </div>
-                                                    <div>
-                                                        <p className="text-xs font-bold text-slate-200">
-                                                            ${t.description} 
-                                                            ${t.totalInstallments ? html`<span className="text-[10px] text-violet-400/80 ml-2 font-medium">(${t.currentInstallment}/${t.totalInstallments} • R$ ${(t.totalValue || 0).toLocaleString('pt-BR', {minimumFractionDigits: 2})})</span>` : ''}
-                                                        </p>
-                                                        <span className="text-[9px] text-slate-500 font-bold uppercase tracking-tighter">${new Date(t.date).toLocaleDateString('pt-BR')} • ${t.method}</span>
+                                                    <div className="min-w-0">
+                                                        <p className="text-xs font-bold text-slate-200 truncate">${t.description}</p>
+                                                        ${t.totalInstallments ? html`<p className="text-[10px] text-violet-400/80 font-medium truncate">Parcela ${t.currentInstallment}/${t.totalInstallments} • Total R$ ${fmtMoney(t.totalValue)}</p>` : ''}
+                                                        <span className="block text-[9px] text-slate-500 font-bold uppercase tracking-tighter truncate">${new Date(t.date).toLocaleDateString('pt-BR')} • ${t.method}</span>
                                                     </div>
                                                 </div>
-                                                <div className="flex items-center gap-4">
+                                                <div className="flex items-center gap-2 sm:gap-4 flex-none">
                                                     <div className="text-right">
-                                                        <p className=${`font-black text-sm transition-value ${t.type === 'INCOME' ? 'text-emerald-500' : 'text-rose-500'} ${showValues ? '' : 'blur-value'}`}>
-                                                            ${t.type === 'INCOME' ? '+' : '-'} R$ ${(t.amount || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                        <p className=${`font-black text-xs sm:text-sm whitespace-nowrap transition-value ${t.type === 'INCOME' ? 'text-emerald-500' : 'text-rose-500'} ${showValues ? '' : 'blur-value'}`}>
+                                                            ${t.type === 'INCOME' ? '+' : '-'} R$ ${fmtMoney(t.amount)}
                                                         </p>
                                                         <span className=${`text-[8px] font-black uppercase ${t.isPaid ? 'text-emerald-500/60' : 'text-slate-500'}`}>${t.isPaid ? 'Efetuado' : 'Pendente'}</span>
                                                     </div>
@@ -2040,21 +2162,19 @@ ${activeTab === 'transactions' ? html`
         </div>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             ${currentTransactions.length === 0 ? html`<div className="col-span-full py-20 text-center text-slate-500 font-bold uppercase text-xs tracking-[0.2em]">Sem dados para este filtro</div>` : currentTransactions.map(t => html`
-                <div key=${t.id} className="bg-slate-900 p-5 rounded-3xl border border-slate-800 flex items-center justify-between gap-4 hover:border-slate-700 transition-all group" onClick=${() => openEdit(t)}>
-                    <div className="flex items-center gap-4 flex-1 min-w-0">
-                        <div className=${`w-12 h-12 rounded-2xl flex items-center justify-center text-sm flex-none shadow-sm ${t.type === 'INCOME' ? 'bg-emerald-500/10 text-emerald-500' : 'bg-rose-500/10 text-rose-500'}`}>
+                <div key=${t.id} className="bg-slate-900 p-3 sm:p-5 rounded-3xl border border-slate-800 flex items-center justify-between gap-2 sm:gap-4 hover:border-slate-700 transition-all group cursor-pointer" onClick=${() => openEdit(t)}>
+                    <div className="flex items-center gap-3 sm:gap-4 flex-1 min-w-0">
+                        <div className=${`w-10 h-10 sm:w-12 sm:h-12 rounded-2xl flex items-center justify-center text-sm flex-none shadow-sm ${t.type === 'INCOME' ? 'bg-emerald-500/10 text-emerald-500' : 'bg-rose-500/10 text-rose-500'}`}>
                             <i className=${t.type === 'INCOME' ? 'fas fa-plus' : 'fas fa-minus'}></i>
                         </div>
-                        <div className="truncate">
-                            <p className="text-[12px] font-black text-slate-100 truncate">
-                                ${t.description} 
-                                ${t.totalInstallments ? html`
-                                    <span className="text-violet-400/90 ml-1 font-medium">
-                                        (${t.currentInstallment}/${t.totalInstallments} • R$ ${(t.totalValue || 0).toLocaleString('pt-BR', {minimumFractionDigits: 2})})
-                                    </span>
-                                ` : ''}
-                            </p>
-                            <p className="text-[9px] font-bold text-slate-500 uppercase tracking-tighter">
+                        <div className="min-w-0 flex-1">
+                            <p className="text-[12px] font-black text-slate-100 truncate">${t.description}</p>
+                            ${t.totalInstallments ? html`
+                                <p className="text-[10px] text-violet-400/90 font-medium truncate">
+                                    Parcela ${t.currentInstallment}/${t.totalInstallments} • Total R$ ${fmtMoney(t.totalValue)}
+                                </p>
+                            ` : ''}
+                            <p className="text-[9px] font-bold text-slate-500 uppercase tracking-tighter truncate">
                                 ${new Date(t.date).toLocaleDateString('pt-BR')} • ${t.method}
                                 ${t.attachment ? html`
                                     <span className="ml-2 text-violet-400">
@@ -2064,10 +2184,10 @@ ${activeTab === 'transactions' ? html`
                             </p>
                         </div>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5 sm:gap-2 flex-none">
                         <div className="text-right">
                             <p className=${`font-black text-xs transition-value whitespace-nowrap ${t.type === 'INCOME' ? 'text-emerald-500' : 'text-rose-500'} ${showValues ? '' : 'blur-value'}`}>
-                                 R$ ${(t.amount || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                 R$ ${fmtMoney(t.amount)}
                             </p>
                             <p className="text-[8px] font-black uppercase text-slate-600">${t.isPaid ? 'Pago' : 'Pendente'}</p>
                         </div>
@@ -2076,14 +2196,14 @@ ${activeTab === 'transactions' ? html`
                             <div className="flex gap-1">
                                 <button 
                                     onClick=${(e) => viewAttachment(e, t)} 
-                                    className="p-2.5 text-violet-400 hover:text-violet-300 transition-colors bg-violet-500/10 rounded-xl"
+                                    className="p-2 sm:p-2.5 text-violet-400 hover:text-violet-300 transition-colors bg-violet-500/10 rounded-xl"
                                     title="Ver anexo"
                                 >
                                     <i className="fas fa-eye text-xs"></i>
                                 </button>
                                 <button 
                                     onClick=${(e) => removeAttachment(e, t.id)} 
-                                    className="p-2.5 text-rose-400 hover:text-rose-300 transition-colors bg-rose-500/10 rounded-xl"
+                                    className="p-2 sm:p-2.5 text-rose-400 hover:text-rose-300 transition-colors bg-rose-500/10 rounded-xl"
                                     title="Remover anexo"
                                 >
                                     <i className="fas fa-times text-xs"></i>
@@ -2092,7 +2212,7 @@ ${activeTab === 'transactions' ? html`
                         ` : html`
                             <button 
                                 onClick=${(e) => handleAttachFile(e, t.id)} 
-                                className="p-2.5 text-slate-400 hover:text-violet-400 transition-colors bg-slate-800/50 rounded-xl group-hover:bg-violet-500/10"
+                                className="p-2 sm:p-2.5 text-slate-400 hover:text-violet-400 transition-colors bg-slate-800/50 rounded-xl group-hover:bg-violet-500/10"
                                 disabled=${uploadingFile === t.id}
                                 title="Anexar comprovante"
                             >
@@ -2104,7 +2224,7 @@ ${activeTab === 'transactions' ? html`
                             </button>
                         `}
                         
-                        <button onClick=${(e) => handleDeleteTransaction(e, t.id)} className="p-2.5 text-slate-700 hover:text-rose-500 transition-colors bg-slate-800/50 rounded-xl group-hover:bg-rose-500/10">
+                        <button onClick=${(e) => handleDeleteTransaction(e, t.id)} className="p-2 sm:p-2.5 text-slate-700 hover:text-rose-500 transition-colors bg-slate-800/50 rounded-xl group-hover:bg-rose-500/10">
                             <i className="fas fa-trash-alt text-xs"></i>
                         </button>
                     </div>
@@ -2114,14 +2234,14 @@ ${activeTab === 'transactions' ? html`
     </div>
 ` : ''}
                         ${activeTab === 'analytics' ? html`
-                            <div className="space-y-8 animate-in">
+                            <div className="space-y-5 sm:space-y-8 animate-in">
                                 <div className="flex justify-between items-center">
-                                    <h3 className="text-lg font-black text-white uppercase tracking-widest">Painel Gráfico</h3>
+                                    <h3 className="text-base sm:text-lg font-black text-white uppercase tracking-widest">Painel Gráfico</h3>
                                 </div>
                                 
                                 <!-- GRÁFICOS ORIGINAIS -->
-                                <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-                                    <div className="bg-slate-900 p-8 rounded-[2.5rem] border border-slate-800 shadow-xl flex flex-col items-center">
+                                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 sm:gap-8">
+                                    <div className="bg-slate-900 p-5 sm:p-8 rounded-[2rem] sm:rounded-[2.5rem] border border-slate-800 shadow-xl flex flex-col items-center">
                                         <h4 className="text-sm font-black text-slate-400 uppercase tracking-widest mb-6 w-full">Distribuição de Valores</h4>
                                         <div className="relative w-full max-w-[320px] aspect-square">
                                             <canvas id="analyticsDoughnutChart"></canvas>
@@ -2129,7 +2249,7 @@ ${activeTab === 'transactions' ? html`
                                         <div className="mt-8 grid grid-cols-2 gap-4 w-full">
                                             <div className="bg-slate-800/30 p-4 rounded-3xl border border-slate-700/50 text-center">
                                                 <p className="text-[8px] font-black text-slate-500 uppercase mb-1">Saldo Líquido</p>
-                                                <p className=${`text-sm font-black ${totals.bal >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>R$ ${totals.bal.toLocaleString('pt-BR', {minimumFractionDigits: 0})}</p>
+                                                <p className=${`text-sm font-black ${totals.bal >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>R$ ${totals.bal.toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}</p>
                                             </div>
                                             <div className="bg-slate-800/30 p-4 rounded-3xl border border-slate-700/50 text-center">
                                                 <p className="text-[8px] font-black text-slate-500 uppercase mb-1">Eficiência</p>
@@ -2137,9 +2257,9 @@ ${activeTab === 'transactions' ? html`
                                             </div>
                                         </div>
                                     </div>
-                                    <div className="bg-slate-900 p-8 rounded-[2.5rem] border border-slate-800 shadow-xl flex flex-col">
+                                    <div className="bg-slate-900 p-5 sm:p-8 rounded-[2rem] sm:rounded-[2.5rem] border border-slate-800 shadow-xl flex flex-col">
                                         <h4 className="text-sm font-black text-slate-400 uppercase tracking-widest mb-6">Volume por Canal (Qtd)</h4>
-                                        <div className="flex-1 flex items-center min-h-[300px]">
+                                        <div className="relative w-full h-[240px] sm:h-[300px]">
                                             <canvas id="analyticsBarChart"></canvas>
                                         </div>
                                         <div className="mt-4 text-[9px] text-slate-500 font-bold uppercase tracking-tighter text-center">
@@ -2149,11 +2269,11 @@ ${activeTab === 'transactions' ? html`
                                 </div>
 
                                 <!-- NOVOS GRÁFICOS -->
-                                <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 sm:gap-8">
                                     <!-- Gráfico de Linha - Comparação Mensal -->
-                                    <div className="bg-slate-900 p-8 rounded-[2.5rem] border border-slate-800 shadow-xl flex flex-col">
+                                    <div className="bg-slate-900 p-5 sm:p-8 rounded-[2rem] sm:rounded-[2.5rem] border border-slate-800 shadow-xl flex flex-col">
                                         <h4 className="text-sm font-black text-slate-400 uppercase tracking-widest mb-6">Evolução Últimos 6 Meses</h4>
-                                        <div className="flex-1 flex items-center min-h-[300px]">
+                                        <div className="relative w-full h-[240px] sm:h-[300px]">
                                             <canvas id="analyticsLineChart"></canvas>
                                         </div>
                                         <div className="mt-6 grid grid-cols-2 gap-4">
@@ -2173,7 +2293,7 @@ ${activeTab === 'transactions' ? html`
                                     </div>
 
                                     <!-- Gráfico de Pizza - Análise por Canal -->
-                                    <div className="bg-slate-900 p-8 rounded-[2.5rem] border border-slate-800 shadow-xl flex flex-col items-center">
+                                    <div className="bg-slate-900 p-5 sm:p-8 rounded-[2rem] sm:rounded-[2.5rem] border border-slate-800 shadow-xl flex flex-col items-center">
                                         <h4 className="text-sm font-black text-slate-400 uppercase tracking-widest mb-6 w-full">Distribuição por Canal</h4>
                                         <div className="relative w-full max-w-[320px] aspect-square">
                                             <canvas id="channelPieChart"></canvas>
@@ -2183,7 +2303,7 @@ ${activeTab === 'transactions' ? html`
                                                 <div key=${method} className="flex justify-between items-center p-3 bg-slate-800/30 rounded-xl border border-slate-700/30">
                                                     <span className="text-[10px] font-black text-slate-400 uppercase">${method}</span>
                                                     <div className="text-right">
-                                                        <p className="text-xs font-black text-white">R$ ${data.total.toLocaleString('pt-BR', {minimumFractionDigits: 0})}</p>
+                                                        <p className="text-xs font-black text-white">R$ ${data.total.toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}</p>
                                                         <p className="text-[8px] text-slate-500">${data.count} transações</p>
                                                     </div>
                                                 </div>
@@ -2193,7 +2313,7 @@ ${activeTab === 'transactions' ? html`
                                 </div>
 
                                 <!-- Dicas Automáticas -->
-                                <div className="bg-gradient-to-br from-violet-600/10 to-indigo-600/10 p-8 rounded-[2.5rem] border border-violet-500/20 shadow-xl">
+                                <div className="bg-gradient-to-br from-violet-600/10 to-indigo-600/10 p-5 sm:p-8 rounded-[2rem] sm:rounded-[2.5rem] border border-violet-500/20 shadow-xl">
                                     <div className="flex items-center gap-3 mb-6">
                                         <div className="w-10 h-10 bg-violet-600/20 text-violet-400 rounded-xl flex items-center justify-center">
                                             <i className="fas fa-lightbulb"></i>
@@ -2215,9 +2335,9 @@ ${activeTab === 'transactions' ? html`
                                 </div>
 
                                 <!-- Resumo da Amostragem (original) -->
-                                <div className="bg-slate-900 p-8 rounded-[2.5rem] border border-slate-800 shadow-xl">
+                                <div className="bg-slate-900 p-5 sm:p-8 rounded-[2rem] sm:rounded-[2.5rem] border border-slate-800 shadow-xl">
                                     <h4 className="text-sm font-black text-slate-400 uppercase tracking-widest mb-6">Resumo da Amostragem</h4>
-                                    <div className="grid grid-cols-2 md:grid-cols-4 gap-6">
+                                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4 sm:gap-6">
                                         <div className="space-y-1">
                                             <span className="text-[9px] font-black text-slate-500 uppercase">Total Transações</span>
                                             <p className="text-xl font-black text-white">${currentTransactions.length}</p>

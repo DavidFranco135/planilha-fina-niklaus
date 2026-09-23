@@ -163,6 +163,18 @@
         input:checked + .slider:before {
           transform: translateX(20px);
         }
+
+        /* Aba deslizante das parcelas */
+        .collapse-wrap {
+          display: grid;
+          grid-template-rows: 0fr;
+          transition: grid-template-rows .35s ease;
+        }
+        .collapse-wrap.open { grid-template-rows: 1fr; }
+        .collapse-wrap > div { overflow: hidden; min-height: 0; }
+        .collapse-wrap:not(.open) > div { visibility: hidden; transition: visibility 0s .35s; }
+        .chevron-rot { transition: transform .3s ease; }
+        .chevron-rot.open { transform: rotate(180deg); }
     </style>
 
     <!-- Mapeamento de Módulos (ESM) -->
@@ -301,15 +313,11 @@
         /**
          * Identifica as parcelas que pertencem à mesma compra
          */
-        const sameInstallmentGroup = (a, b) => {
-            if (!a.totalInstallments || !b.totalInstallments) return false;
-            if (a.groupId || b.groupId) return a.groupId === b.groupId;
-            return a.description === b.description
-                && a.totalInstallments === b.totalInstallments
-                && a.totalValue === b.totalValue
-                && a.method === b.method
-                && !!a.isSecondary === !!b.isSecondary
-                && (a.createdAt?.seconds || 0) === (b.createdAt?.seconds || 0);
+        const groupKeyOf = (t) => {
+            if (!(t.totalInstallments > 1)) return null;
+            if (t.groupId) return 'g:' + t.groupId;
+            // Compras antigas (sem groupId): parcelas criadas juntas no mesmo lote
+            return ['old', t.description, t.totalInstallments, t.totalValue, t.method, !!t.isSecondary, t.createdAt?.seconds || 0].join('|');
         };
 
         /**
@@ -403,6 +411,8 @@
             // Estados para anexos
 const [attachments, setAttachments] = useState({});
 const [uploadingFile, setUploadingFile] = useState(null);
+const [editingGroupKey, setEditingGroupKey] = useState(null);
+const [expandedGroups, setExpandedGroups] = useState({});
 
     const isAdmin = useMemo(() => user?.email?.toLowerCase() === 'davidbhmg147@gmail.com', [user]);
 
@@ -855,15 +865,121 @@ const removeAttachment = async (e, transactionId) => {
                 setNewTx({
                     ...tx,
                     amount: fmtMoney(tx.amount),
-                    editTotalValue: tx.totalInstallments ? fmtMoney(tx.totalValue) : '',
-                    applyToGroup: !!tx.totalInstallments,
                     date: tx.date ? tx.date.split('T')[0] : new Date().toISOString().split('T')[0]
+                });
+                setEditingGroupKey(null);
+                setShowModal(true);
+            };
+
+            // Parcelas de uma compra, em ordem (1/N, 2/N, ...)
+            const getGroupParcels = (key) => transactions
+                .filter(t => groupKeyOf(t) === key)
+                .sort((a, b) => (a.currentInstallment || 0) - (b.currentInstallment || 0));
+
+            /**
+             * Abre a edição da compra parcelada inteira (valor total, tipo, canal, data e nº de parcelas)
+             */
+            const openEditGroup = (key) => {
+                const parcels = getGroupParcels(key);
+                if (!parcels.length) return;
+                const first = parcels[0];
+                const allPaid = parcels.every(p => p.isPaid);
+                setEditingId(null);
+                setEditingGroupKey(key);
+                setNewTx({
+                    description: first.description || '',
+                    amount: fmtMoney(first.totalValue || parcels.reduce((s, p) => s + (parseFloat(p.amount) || 0), 0)),
+                    type: first.type || 'EXPENSE',
+                    method: first.method || 'CREDITO',
+                    date: (first.date || new Date().toISOString()).split('T')[0],
+                    installments: first.totalInstallments || parcels.length,
+                    isPaid: allPaid,
+                    groupPaidInitial: allPaid,
+                    isSecondary: !!first.isSecondary
                 });
                 setShowModal(true);
             };
 
+            /**
+             * Salva a compra parcelada inteira: recalcula valores e datas de todas as parcelas,
+             * cria parcelas novas ou remove as que sobrarem se o número de parcelas mudar.
+             */
+            const saveGroup = async () => {
+                const parcels = getGroupParcels(editingGroupKey);
+                if (!parcels.length) { setShowModal(false); return; }
+                const total = round2(parseMoney(newTx.amount));
+                const count = Math.max(1, parseInt(newTx.installments) || 1);
+                if (total <= 0) { alert("Informe o valor total."); return; }
+                const values = splitInstallments(total, count);
+                const baseDate = new Date(newTx.date + "T12:00:00");
+                const groupId = parcels[0].groupId || parcels[0].id;
+                const paidChanged = newTx.isPaid !== newTx.groupPaidInitial;
+                const batch = writeBatch(db);
+                for (let i = 0; i < count; i++) {
+                    const data = {
+                        description: newTx.description,
+                        type: newTx.type,
+                        method: newTx.method,
+                        amount: values[i],
+                        totalValue: total,
+                        currentInstallment: i + 1,
+                        totalInstallments: count,
+                        groupId,
+                        date: addMonthsSafe(baseDate, i).toISOString()
+                    };
+                    if (parcels[i]) {
+                        batch.update(doc(db, "transactions", parcels[i].id), paidChanged ? { ...data, isPaid: newTx.isPaid } : data);
+                    } else {
+                        batch.set(doc(collection(db, "transactions")), {
+                            ...data,
+                            isPaid: newTx.isPaid,
+                            isSecondary: !!newTx.isSecondary,
+                            installments: 1,
+                            userId: user.id,
+                            createdAt: serverTimestamp()
+                        });
+                    }
+                }
+                parcels.slice(count).forEach(p => batch.delete(doc(db, "transactions", p.id)));
+                await batch.commit();
+                playMoneySfx();
+            };
+
+            const handleDeleteGroup = async (e, key) => {
+                if (e) { e.preventDefault(); e.stopPropagation(); }
+                const parcels = getGroupParcels(key);
+                if (!parcels.length) return;
+                if (!confirm(`Excluir a compra "${parcels[0].description}" e todas as ${parcels.length} parcelas?`)) return;
+                try {
+                    const batch = writeBatch(db);
+                    parcels.forEach(p => batch.delete(doc(db, "transactions", p.id)));
+                    await batch.commit();
+                    playTrashSfx();
+                    setShowModal(false);
+                } catch (err) {
+                    alert("Erro ao excluir parcelas.");
+                }
+            };
+
+            const toggleParcelPaid = async (e, t) => {
+                e.preventDefault();
+                e.stopPropagation();
+                try {
+                    await updateDoc(doc(db, "transactions", t.id), { isPaid: !t.isPaid });
+                } catch (err) {
+                    alert("Erro ao atualizar parcela.");
+                }
+            };
+
+            const toggleGroup = (e, key) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setExpandedGroups(prev => ({ ...prev, [key]: !prev[key] }));
+            };
+
             const openAddTransaction = (secondary = false) => {
                 setEditingId(null);
+                setEditingGroupKey(null);
                 setNewTx({ 
                     description: '', amount: '', type: 'EXPENSE', 
                     date: new Date().toISOString().split('T')[0], 
@@ -878,43 +994,20 @@ const removeAttachment = async (e, transactionId) => {
              */
             const saveTransaction = async (e) => {
                 e.preventDefault();
-                const { editTotalValue, applyToGroup, id: _id, ...txData } = newTx;
+                const { groupPaidInitial, id: _id, ...txData } = newTx;
                 const totalAmountInput = round2(parseMoney(newTx.amount));
                 const instCount = parseInt(newTx.installments) || 1;
                 if (totalAmountInput <= 0) { alert("Informe um valor válido."); return; }
                 try {
-                    if (editingId) {
-                        const original = transactions.find(t => t.id === editingId);
-                        if (original?.totalInstallments > 1 && applyToGroup) {
-                            // Edição de compra parcelada: recalcula todas as parcelas a partir do valor total
-                            const newTotal = round2(parseMoney(editTotalValue));
-                            if (newTotal <= 0) { alert("Informe o valor total da compra."); return; }
-                            const group = transactions.filter(t => t.id === editingId || sameInstallmentGroup(t, original));
-                            const values = splitInstallments(newTotal, original.totalInstallments);
-                            const groupId = original.groupId || editingId;
-                            const batch = writeBatch(db);
-                            group.forEach(t => {
-                                const shared = {
-                                    description: txData.description,
-                                    method: txData.method,
-                                    type: txData.type,
-                                    totalValue: newTotal,
-                                    amount: values[(t.currentInstallment || 1) - 1] ?? values[0],
-                                    groupId
-                                };
-                                const own = t.id === editingId
-                                    ? { isPaid: txData.isPaid, date: new Date(txData.date + "T12:00:00").toISOString() }
-                                    : {};
-                                batch.update(doc(db, "transactions", t.id), { ...shared, ...own });
-                            });
-                            await batch.commit();
-                        } else {
-                            // Edição simples (apenas este registro)
-                            await updateDoc(doc(db, "transactions", editingId), {
-                                ...txData, amount: totalAmountInput,
-                                date: new Date(txData.date + "T12:00:00").toISOString()
-                            });
-                        }
+                    if (editingGroupKey) {
+                        // Edição da compra parcelada inteira
+                        await saveGroup();
+                    } else if (editingId) {
+                        // Edição de um único registro (ou de uma parcela específica)
+                        await updateDoc(doc(db, "transactions", editingId), {
+                            ...txData, amount: totalAmountInput,
+                            date: new Date(txData.date + "T12:00:00").toISOString()
+                        });
                     } else if (instCount > 1 && newTx.method === 'CREDITO' && newTx.type === 'EXPENSE') {
                         // Lógica de Parcelamento (Cria múltiplos registros em batch)
                         const batch = writeBatch(db);
@@ -1279,6 +1372,28 @@ const handleAppShare = async () => {
                            .filter(t => methodFilter === 'ALL' ? true : t.method === methodFilter);
             }, [transactions, activeTab, filterMonth, typeFilter, methodFilter, viewSecondaryTransactions, balanceMode, accumStart, accumEnd]);
 
+            // Memoized: Itens exibidos nas listas — compras parceladas viram um único lançamento com as parcelas agrupadas
+            const displayItems = useMemo(() => {
+                const allByKey = {};
+                transactions.forEach(t => {
+                    const key = groupKeyOf(t);
+                    if (key) (allByKey[key] = allByKey[key] || []).push(t);
+                });
+                const items = [];
+                const groups = {};
+                currentTransactions.forEach(t => {
+                    const key = groupKeyOf(t);
+                    if (!key) { items.push({ kind: 'single', key: t.id, tx: t }); return; }
+                    if (!groups[key]) {
+                        const parcels = [...(allByKey[key] || [t])].sort((a, b) => (a.currentInstallment || 0) - (b.currentInstallment || 0));
+                        groups[key] = { kind: 'group', key, parcels, head: parcels[0], inPeriod: [] };
+                        items.push(groups[key]);
+                    }
+                    groups[key].inPeriod.push(t);
+                });
+                return items;
+            }, [currentTransactions, transactions]);
+
             // Memoized: Totais (Entradas, Saídas e Saldo)
             const totals = useMemo(() => {
                 const base = (activeTab === 'secondary' || (activeTab === 'transactions' && viewSecondaryTransactions) || (activeTab === 'analytics' && viewSecondaryTransactions)) 
@@ -1447,7 +1562,7 @@ const automaticTips = useMemo(() => {
                 
                 const rows = currentTransactions.map(t => [
                     new Date(t.date).toLocaleDateString('pt-BR'), 
-                    t.description + (t.totalInstallments ? ` (${t.currentInstallment}/${t.totalInstallments} - Total R$ ${(t.totalValue || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})` : ''), 
+                    t.description + (t.totalInstallments > 1 ? ` (${t.currentInstallment}/${t.totalInstallments} - Total R$ ${(t.totalValue || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})` : ''), 
                     t.method || '-', 
                     t.isPaid ? 'Sim' : 'Não',
                     `R$ ${(t.amount || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
@@ -1794,13 +1909,107 @@ const automaticTips = useMemo(() => {
             const currentActiveName = (activeTab === 'secondary' || (activeTab === 'transactions' && viewSecondaryTransactions)) ? secondaryName : profileName;
             const currentActivePhoto = (activeTab === 'secondary' || (activeTab === 'transactions' && viewSecondaryTransactions)) ? secondaryPhoto : profilePhoto;
 
+            // Seletor Visão Mensal / Visão Geral (usado no Início, Extrato e Gráfico)
+            const balanceToggle = html`
+                <div className="flex justify-end">
+                    <div className="inline-flex p-1 bg-slate-900/50 rounded-xl border border-slate-800">
+                        <button onClick=${() => { setBalanceMode('MONTHLY'); setAccumStart(''); setAccumEnd(''); }} className=${`px-4 py-2 rounded-lg text-[9px] font-black uppercase transition-all ${balanceMode === 'MONTHLY' ? 'bg-violet-600 text-white shadow-lg shadow-violet-600/20' : 'text-slate-500 hover:text-slate-300'}`}>Visão Mensal</button>
+                        <button onClick=${() => setBalanceMode('ACCUMULATED')} className=${`px-4 py-2 rounded-lg text-[9px] font-black uppercase transition-all ${balanceMode === 'ACCUMULATED' ? 'bg-violet-600 text-white shadow-lg shadow-violet-600/20' : 'text-slate-500 hover:text-slate-300'}`}>Visão Geral</button>
+                    </div>
+                </div>
+            `;
+
+            /**
+             * Lançamento parcelado: mostra o valor total lançado e esconde as parcelas numa aba deslizante
+             */
+            const renderInstallmentGroup = (g, variant) => {
+                const h = g.head;
+                const open = !!expandedGroups[g.key];
+                const isInc = h.type === 'INCOME';
+                const sumAll = round2(g.parcels.reduce((s, p) => s + (parseFloat(p.amount) || 0), 0));
+                const total = h.totalValue > 0 ? h.totalValue : sumAll;
+                const inconsistent = Math.abs(sumAll - total) > 0.05;
+                const periodSum = round2(g.inPeriod.reduce((s, p) => s + (parseFloat(p.amount) || 0), 0));
+                const paidCount = g.parcels.filter(p => p.isPaid).length;
+                const inPeriodIds = new Set(g.inPeriod.map(p => p.id));
+                const periodLabel = balanceMode === 'MONTHLY'
+                    ? `Neste mês: ${g.inPeriod.map(p => p.currentInstallment).join(', ')}/${h.totalInstallments} • R$ ${fmtMoney(periodSum)}`
+                    : (g.inPeriod.length < g.parcels.length ? `No período: ${g.inPeriod.length} parcelas • R$ ${fmtMoney(periodSum)}` : null);
+                const isHome = variant === 'home';
+                const pad = isHome ? 'px-4 sm:px-8' : 'px-3 sm:px-5';
+
+                return html`
+                    <div key=${g.key} className=${isHome ? '' : 'bg-slate-900 rounded-3xl border border-slate-800 hover:border-slate-700 transition-all overflow-hidden'}>
+                        <div className=${`flex items-center justify-between gap-2 sm:gap-4 ${pad} py-4 ${isHome ? 'sm:py-5 hover:bg-slate-800/20' : 'sm:py-5'} cursor-pointer transition-colors group`} onClick=${() => openEditGroup(g.key)}>
+                            <div className="flex items-center gap-3 sm:gap-4 flex-1 min-w-0">
+                                <div className=${`relative ${isHome ? 'w-9 h-9 sm:w-10 sm:h-10 rounded-xl' : 'w-10 h-10 sm:w-12 sm:h-12 rounded-2xl'} flex-none flex items-center justify-center text-xs shadow-sm ${isInc ? 'bg-emerald-500/10 text-emerald-500 border border-emerald-500/10' : 'bg-rose-500/10 text-rose-500 border border-rose-500/10'}`}>
+                                    <i className="fas fa-layer-group"></i>
+                                    <span className="absolute -bottom-1 -right-1 bg-violet-600 text-white text-[7px] font-black px-1 rounded">${h.totalInstallments}x</span>
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                    <p className="text-xs sm:text-[13px] font-black text-slate-100 truncate">${h.description}</p>
+                                    <p className="text-[10px] text-violet-400/90 font-bold truncate">
+                                        ${h.totalInstallments}x de R$ ${fmtMoney(splitInstallments(total, h.totalInstallments)[0])} • ${paidCount}/${g.parcels.length} pagas
+                                    </p>
+                                    <p className="text-[9px] text-slate-500 font-bold uppercase tracking-tighter truncate">
+                                        ${periodLabel || `${new Date(h.date).toLocaleDateString('pt-BR')} • ${h.method}`}
+                                    </p>
+                                    ${inconsistent ? html`<p className="text-[9px] text-amber-400 font-bold truncate"><i className="fas fa-exclamation-triangle"></i> Valores inconsistentes — toque para corrigir</p>` : ''}
+                                </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 sm:gap-3 flex-none">
+                                <div className="text-right">
+                                    <p className=${`font-black text-xs sm:text-sm whitespace-nowrap transition-value ${isInc ? 'text-emerald-500' : 'text-rose-500'} ${showValues ? '' : 'blur-value'}`}>
+                                        ${isInc ? '+' : '-'} R$ ${fmtMoney(total)}
+                                    </p>
+                                    <span className="text-[8px] font-black uppercase text-slate-500">${isInc ? 'Entrada total' : 'Saída total'}</span>
+                                </div>
+                                <button onClick=${(e) => toggleGroup(e, g.key)} className=${`p-2 sm:p-2.5 rounded-xl transition-colors ${open ? 'bg-violet-500/20 text-violet-300' : 'bg-slate-800/50 text-slate-400 hover:text-violet-400'}`} title="Ver parcelas">
+                                    <i className=${`fas fa-chevron-down text-xs chevron-rot ${open ? 'open' : ''}`}></i>
+                                </button>
+                                <button onClick=${(e) => handleDeleteGroup(e, g.key)} className="p-2 sm:p-2.5 text-slate-700 hover:text-rose-500 transition-colors bg-slate-800/50 rounded-xl group-hover:bg-rose-500/10" title="Excluir compra inteira">
+                                    <i className="fas fa-trash-alt text-xs"></i>
+                                </button>
+                            </div>
+                        </div>
+                        <div className=${`collapse-wrap ${open ? 'open' : ''}`}>
+                            <div>
+                                <div className=${`${pad} pb-4 space-y-1.5`}>
+                                    <div className="flex items-center justify-between px-1 pb-1 border-t border-slate-800/60 pt-3">
+                                        <span className="text-[9px] font-black text-slate-500 uppercase tracking-widest">Parcelas</span>
+                                        <span className="text-[9px] font-bold text-slate-500">Toque numa parcela para editar só ela</span>
+                                    </div>
+                                    ${g.parcels.map(p => html`
+                                        <div key=${p.id} onClick=${() => openEdit(p)} className=${`flex items-center justify-between gap-2 p-2.5 rounded-xl border cursor-pointer transition-colors ${inPeriodIds.has(p.id) ? 'bg-violet-500/10 border-violet-500/30' : 'bg-slate-800/30 border-slate-800 hover:border-slate-700'}`}>
+                                            <div className="flex items-center gap-2.5 min-w-0">
+                                                <span className="flex-none w-11 text-center text-[10px] font-black text-violet-300 bg-violet-500/10 rounded-lg py-1">${p.currentInstallment}/${p.totalInstallments}</span>
+                                                <span className="text-[10px] font-bold text-slate-400 truncate">${new Date(p.date).toLocaleDateString('pt-BR')}</span>
+                                            </div>
+                                            <div className="flex items-center gap-1.5 flex-none">
+                                                <span className=${`text-[11px] font-black whitespace-nowrap transition-value ${isInc ? 'text-emerald-400' : 'text-rose-400'} ${showValues ? '' : 'blur-value'}`}>R$ ${fmtMoney(p.amount)}</span>
+                                                <button onClick=${(e) => toggleParcelPaid(e, p)} className=${`px-2 py-1 rounded-lg text-[8px] font-black uppercase transition-colors ${p.isPaid ? 'bg-emerald-500/15 text-emerald-400' : 'bg-slate-700/50 text-slate-400 hover:text-emerald-400'}`} title="Marcar como pago/pendente">
+                                                    ${p.isPaid ? 'Pago' : 'Pendente'}
+                                                </button>
+                                                <button onClick=${(e) => handleDeleteTransaction(e, p.id)} className="p-1.5 text-slate-600 hover:text-rose-500 transition-colors" title="Excluir só esta parcela">
+                                                    <i className="fas fa-times text-[10px]"></i>
+                                                </button>
+                                            </div>
+                                        </div>
+                                    `)}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            };
+
             return html`
                 <div className="min-h-screen flex flex-col md:flex-row pb-20 md:pb-0">
                     <!-- Modal para Adicionar/Editar Transação -->
                     ${showModal && html`
                         <div className="fixed inset-0 z-[100000] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in">
                             <div className="bg-slate-900 w-full max-w-lg rounded-3xl p-6 shadow-2xl border border-slate-800 max-h-[90vh] overflow-y-auto">
-                                <h2 className="text-xl font-black text-white mb-6">${editingId ? 'Editar' : 'Nova'} Transação</h2>
+                                <h2 className="text-xl font-black text-white mb-6">${editingGroupKey ? 'Editar Compra Parcelada' : (editingId ? (newTx.totalInstallments > 1 ? `Editar Parcela ${newTx.currentInstallment}/${newTx.totalInstallments}` : 'Editar Transação') : 'Nova Transação')}</h2>
                                 <form onSubmit=${saveTransaction} className="space-y-4">
                                     <div className="space-y-1">
                                         <label className="text-[10px] font-bold text-slate-500 uppercase ml-1">Descrição</label>
@@ -1809,12 +2018,12 @@ const automaticTips = useMemo(() => {
                                     <div className="grid grid-cols-2 gap-3">
                                         <div className="space-y-1">
                                             <label className="text-[10px] font-bold text-slate-500 uppercase ml-1">
-                                                ${newTx.totalInstallments ? 'Valor da Parcela' : ((newTx.method === 'CREDITO' && newTx.type === 'EXPENSE' && !editingId) ? 'Valor Total' : 'Valor')}
+                                                ${editingGroupKey ? 'Valor Total' : ((editingId && newTx.totalInstallments > 1) ? 'Valor da Parcela' : ((newTx.method === 'CREDITO' && newTx.type === 'EXPENSE' && !editingId) ? 'Valor Total' : 'Valor'))}
                                             </label>
-                                            <input type="text" inputMode="decimal" required placeholder="0,00" disabled=${!!(newTx.totalInstallments && newTx.applyToGroup)} className="w-full p-3 bg-slate-800 border-0 rounded-xl ring-1 ring-slate-700 disabled:opacity-40" value=${newTx.amount} onInput=${e => setNewTx({...newTx, amount: e.target.value})} />
+                                            <input type="text" inputMode="decimal" required placeholder="0,00" className="w-full p-3 bg-slate-800 border-0 rounded-xl ring-1 ring-slate-700" value=${newTx.amount} onInput=${e => setNewTx({...newTx, amount: e.target.value})} />
                                         </div>
                                         <div className="space-y-1">
-                                            <label className="text-[10px] font-bold text-slate-500 uppercase ml-1">Data</label>
+                                            <label className="text-[10px] font-bold text-slate-500 uppercase ml-1">${editingGroupKey ? 'Data da 1ª Parcela' : 'Data'}</label>
                                             <input type="date" required className="w-full p-3 bg-slate-800 border-0 rounded-xl ring-1 ring-slate-700" value=${newTx.date} onInput=${e => setNewTx({...newTx, date: e.target.value})} />
                                         </div>
                                     </div>
@@ -1836,7 +2045,7 @@ const automaticTips = useMemo(() => {
                                             </select>
                                         </div>
                                     </div>
-                                    ${!editingId && newTx.method === 'CREDITO' && newTx.type === 'EXPENSE' && html`
+                                    ${(editingGroupKey || (!editingId && newTx.method === 'CREDITO' && newTx.type === 'EXPENSE')) && html`
                                         <div className="space-y-1">
                                             <label className="text-[10px] font-bold text-slate-500 uppercase ml-1">Número de Parcelas</label>
                                             <input type="number" min="1" className="w-full p-3 bg-slate-800 border-0 rounded-xl ring-1 ring-slate-700" value=${newTx.installments} onInput=${e => setNewTx({...newTx, installments: e.target.value})} />
@@ -1848,29 +2057,25 @@ const automaticTips = useMemo(() => {
                                         </div>
                                     `}
                                     ${editingId && newTx.totalInstallments > 1 && html`
-                                        <div className="space-y-3 p-3 bg-violet-500/5 rounded-xl border border-violet-500/20">
-                                            <p className="text-[10px] font-black text-violet-400 uppercase">Parcela ${newTx.currentInstallment}/${newTx.totalInstallments}</p>
-                                            <div className="flex items-center gap-3">
-                                                <input type="checkbox" id="applyGroup" checked=${newTx.applyToGroup} onChange=${e => setNewTx({...newTx, applyToGroup: e.target.checked})} className="w-5 h-5 accent-violet-500" />
-                                                <label htmlFor="applyGroup" className="text-xs font-bold text-slate-300">Recalcular todas as parcelas desta compra</label>
-                                            </div>
-                                            ${newTx.applyToGroup ? html`
-                                                <div className="space-y-1">
-                                                    <label className="text-[10px] font-bold text-slate-500 uppercase ml-1">Valor Total da Compra</label>
-                                                    <input type="text" inputMode="decimal" placeholder="0,00" className="w-full p-3 bg-slate-800 border-0 rounded-xl ring-1 ring-slate-700" value=${newTx.editTotalValue} onInput=${e => setNewTx({...newTx, editTotalValue: e.target.value})} />
-                                                    ${parseMoney(newTx.editTotalValue) > 0 ? html`
-                                                        <p className="text-[10px] text-violet-400 font-bold ml-1">
-                                                            ${newTx.totalInstallments}x de R$ ${fmtMoney(splitInstallments(round2(parseMoney(newTx.editTotalValue)), newTx.totalInstallments)[0])}
-                                                        </p>
-                                                    ` : ''}
-                                                </div>
-                                            ` : ''}
+                                        <div className="flex items-center justify-between gap-3 p-3 bg-violet-500/5 rounded-xl border border-violet-500/20">
+                                            <p className="text-[10px] font-bold text-slate-400 leading-snug">
+                                                Você está editando <span className="text-violet-400 font-black">só a parcela ${newTx.currentInstallment}/${newTx.totalInstallments}</span>.
+                                                Total da compra: R$ ${fmtMoney(newTx.totalValue)}
+                                            </p>
+                                            <button type="button" onClick=${() => openEditGroup(groupKeyOf(newTx))} className="flex-none px-3 py-2 bg-violet-600/20 text-violet-300 rounded-lg text-[9px] font-black uppercase hover:bg-violet-600/30">
+                                                Editar compra inteira
+                                            </button>
                                         </div>
                                     `}
                                     <div className="flex items-center gap-3 p-3 bg-slate-800/50 rounded-xl border border-slate-700">
                                         <input type="checkbox" id="pago" checked=${newTx.isPaid} onChange=${e => setNewTx({...newTx, isPaid: e.target.checked})} className="w-5 h-5 accent-emerald-500" />
-                                        <label htmlFor="pago" className="text-xs font-bold text-slate-300">Marcar como Pago</label>
+                                        <label htmlFor="pago" className="text-xs font-bold text-slate-300">${editingGroupKey ? 'Todas as parcelas pagas' : 'Marcar como Pago'}</label>
                                     </div>
+                                    ${editingGroupKey && html`
+                                        <button type="button" onClick=${(e) => handleDeleteGroup(e, editingGroupKey)} className="w-full py-3 text-[10px] font-black uppercase text-rose-400 bg-rose-500/10 rounded-xl hover:bg-rose-500/20 transition-colors">
+                                            <i className="fas fa-trash-alt mr-1"></i> Excluir compra inteira
+                                        </button>
+                                    `}
                                     <div className="flex gap-3 pt-4">
                                         <button type="button" onClick=${() => setShowModal(false)} className="flex-1 py-3 font-bold text-slate-500">Cancelar</button>
                                         <button type="submit" className="flex-1 py-3 bg-violet-600 text-white font-bold rounded-xl shadow-lg">Salvar</button>
@@ -2069,12 +2274,7 @@ const automaticTips = useMemo(() => {
 
                         ${(activeTab === 'dashboard' || activeTab === 'secondary') ? html`
                             <div className="space-y-6 animate-in">
-                                <div className="flex justify-end mb-2">
-                                    <div className="inline-flex p-1 bg-slate-900/50 rounded-xl border border-slate-800">
-                                        <button onClick=${() => { setBalanceMode('MONTHLY'); setAccumStart(''); setAccumEnd(''); }} className=${`px-4 py-2 rounded-lg text-[9px] font-black uppercase transition-all ${balanceMode === 'MONTHLY' ? 'bg-violet-600 text-white shadow-lg shadow-violet-600/20' : 'text-slate-500 hover:text-slate-300'}`}>Visão Mensal</button>
-                                        <button onClick=${() => setBalanceMode('ACCUMULATED')} className=${`px-4 py-2 rounded-lg text-[9px] font-black uppercase transition-all ${balanceMode === 'ACCUMULATED' ? 'bg-violet-600 text-white shadow-lg shadow-violet-600/20' : 'text-slate-500 hover:text-slate-300'}`}>Visão Geral</button>
-                                    </div>
-                                </div>
+                                ${balanceToggle}
                                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
                                     <div onClick=${() => navigateToExtrato(activeTab === 'secondary', 'INCOME')} className="bg-slate-900 p-6 rounded-[2rem] border border-slate-800 cursor-pointer hover:border-emerald-500/30 hover:bg-emerald-500/5 transition-all group">
                                         <div className="flex items-center justify-between mb-2">
@@ -2112,7 +2312,7 @@ const automaticTips = useMemo(() => {
                                         <button onClick=${() => navigateToExtrato(activeTab === 'secondary')} className="text-violet-400 text-[10px] font-black uppercase hover:text-violet-300 transition-colors">Extrato Completo <i className="fas fa-external-link-alt ml-1"></i></button>
                                     </div>
                                     <div className="divide-y divide-slate-800/40">
-                                        ${currentTransactions.length === 0 ? html`<div className="p-10 text-center text-slate-500 text-xs font-bold uppercase tracking-widest">Nenhuma transação encontrada</div>` : currentTransactions.slice(0, 10).map(t => html`
+                                        ${displayItems.length === 0 ? html`<div className="p-10 text-center text-slate-500 text-xs font-bold uppercase tracking-widest">Nenhuma transação encontrada</div>` : displayItems.slice(0, 10).map(item => item.kind === 'group' ? renderInstallmentGroup(item, 'home') : (t => html`
                                             <div key=${t.id} className="flex items-center justify-between gap-3 px-4 sm:px-8 py-4 sm:py-5 hover:bg-slate-800/20 cursor-pointer transition-colors group" onClick=${() => openEdit(t)}>
                                                 <div className="flex items-center gap-3 sm:gap-4 flex-1 min-w-0">
                                                     <div className=${`w-9 h-9 sm:w-10 sm:h-10 flex-none rounded-xl flex items-center justify-center text-xs shadow-sm ${t.type === 'INCOME' ? 'bg-emerald-500/10 text-emerald-500 border border-emerald-500/10' : 'bg-rose-500/10 text-rose-500 border border-rose-500/10'}`}>
@@ -2120,7 +2320,7 @@ const automaticTips = useMemo(() => {
                                                     </div>
                                                     <div className="min-w-0">
                                                         <p className="text-xs font-bold text-slate-200 truncate">${t.description}</p>
-                                                        ${t.totalInstallments ? html`<p className="text-[10px] text-violet-400/80 font-medium truncate">Parcela ${t.currentInstallment}/${t.totalInstallments} • Total R$ ${fmtMoney(t.totalValue)}</p>` : ''}
+                                                        ${t.totalInstallments > 1 ? html`<p className="text-[10px] text-violet-400/80 font-medium truncate">Parcela ${t.currentInstallment}/${t.totalInstallments} • Total R$ ${fmtMoney(t.totalValue)}</p>` : ''}
                                                         <span className="block text-[9px] text-slate-500 font-bold uppercase tracking-tighter truncate">${new Date(t.date).toLocaleDateString('pt-BR')} • ${t.method}</span>
                                                     </div>
                                                 </div>
@@ -2136,7 +2336,7 @@ const automaticTips = useMemo(() => {
                                                     </button>
                                                 </div>
                                             </div>
-                                        `)}
+                                        `)(item.tx))}
                                     </div>
                                 </div>
                             </div>
@@ -2144,6 +2344,7 @@ const automaticTips = useMemo(() => {
 
 ${activeTab === 'transactions' ? html`
     <div className="space-y-4 animate-in">
+        ${balanceToggle}
         <div className="bg-slate-900 p-6 rounded-[2.5rem] border border-slate-800 space-y-5 shadow-sm">
             <div className="flex flex-col gap-4">
                 <div className="flex p-1 bg-slate-950 rounded-2xl gap-1 w-full no-scrollbar overflow-x-auto border border-slate-800">
@@ -2160,8 +2361,8 @@ ${activeTab === 'transactions' ? html`
                 </div>
             </div>
         </div>
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            ${currentTransactions.length === 0 ? html`<div className="col-span-full py-20 text-center text-slate-500 font-bold uppercase text-xs tracking-[0.2em]">Sem dados para este filtro</div>` : currentTransactions.map(t => html`
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+            ${displayItems.length === 0 ? html`<div className="col-span-full py-20 text-center text-slate-500 font-bold uppercase text-xs tracking-[0.2em]">Sem dados para este filtro</div>` : displayItems.map(item => item.kind === 'group' ? renderInstallmentGroup(item, 'extrato') : (t => html`
                 <div key=${t.id} className="bg-slate-900 p-3 sm:p-5 rounded-3xl border border-slate-800 flex items-center justify-between gap-2 sm:gap-4 hover:border-slate-700 transition-all group cursor-pointer" onClick=${() => openEdit(t)}>
                     <div className="flex items-center gap-3 sm:gap-4 flex-1 min-w-0">
                         <div className=${`w-10 h-10 sm:w-12 sm:h-12 rounded-2xl flex items-center justify-center text-sm flex-none shadow-sm ${t.type === 'INCOME' ? 'bg-emerald-500/10 text-emerald-500' : 'bg-rose-500/10 text-rose-500'}`}>
@@ -2169,7 +2370,7 @@ ${activeTab === 'transactions' ? html`
                         </div>
                         <div className="min-w-0 flex-1">
                             <p className="text-[12px] font-black text-slate-100 truncate">${t.description}</p>
-                            ${t.totalInstallments ? html`
+                            ${t.totalInstallments > 1 ? html`
                                 <p className="text-[10px] text-violet-400/90 font-medium truncate">
                                     Parcela ${t.currentInstallment}/${t.totalInstallments} • Total R$ ${fmtMoney(t.totalValue)}
                                 </p>
@@ -2229,14 +2430,15 @@ ${activeTab === 'transactions' ? html`
                         </button>
                     </div>
                 </div>
-            `)}
+            `)(item.tx))}
         </div>
     </div>
 ` : ''}
                         ${activeTab === 'analytics' ? html`
                             <div className="space-y-5 sm:space-y-8 animate-in">
-                                <div className="flex justify-between items-center">
+                                <div className="flex flex-wrap justify-between items-center gap-3">
                                     <h3 className="text-base sm:text-lg font-black text-white uppercase tracking-widest">Painel Gráfico</h3>
+                                    ${balanceToggle}
                                 </div>
                                 
                                 <!-- GRÁFICOS ORIGINAIS -->

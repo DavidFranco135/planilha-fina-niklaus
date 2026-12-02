@@ -299,6 +299,22 @@
         };
 
         /**
+         * Fatura do cartão: data de vencimento da parcela (index 0 = 1ª parcela).
+         * Compras feitas a partir do dia de fechamento entram na fatura seguinte.
+         */
+        const invoiceDueDate = (purchaseISO, index, closingDay, dueDay) => {
+            const p = new Date(purchaseISO);
+            let month = p.getMonth() + (p.getDate() >= closingDay ? 1 : 0);
+            if (dueDay <= closingDay) month += 1; // vencimento cai no mês seguinte ao fechamento
+            month += index;
+            const year = p.getFullYear();
+            const lastDay = new Date(year, month + 1, 0).getDate();
+            return new Date(year, month, Math.min(dueDay, lastDay), 12);
+        };
+        const isCardInstallment = (t) => t.type === 'EXPENSE' && t.method === 'CREDITO' && t.totalInstallments > 1;
+        const localDateStr = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+        /**
          * Ordena transações pela data (mais recente primeiro); parcelas da mesma compra ficam em sequência.
          */
         const sortTransactions = (list) => [...list].sort((a, b) => {
@@ -388,6 +404,15 @@
     const [transactions, setTransactions] = useState([]);
     const [showModal, setShowModal] = useState(false);
     const [editingId, setEditingId] = useState(null);
+
+    // Cartão de crédito: dia de fechamento e de vencimento da fatura
+    const [cardClosingDay, setCardClosingDay] = useState(0);
+    const [cardDueDay, setCardDueDay] = useState(0);
+    const [cardClosingInput, setCardClosingInput] = useState('');
+    const [cardDueInput, setCardDueInput] = useState('');
+    const [cardSaving, setCardSaving] = useState(false);
+    const cardSyncRunning = useRef(false);
+    const cardConfigured = cardClosingDay > 0 && cardDueDay > 0;
     
     // Estados do Painel Admin (ADICIONADOS PARA CORREÇÃO)
     const [adminTab, setAdminTab] = useState('inbox'); 
@@ -529,6 +554,10 @@ const [expandedGroups, setExpandedGroups] = useState({});
     setProfilePhoto(userData.photoURL || "");
     setSecondaryPhoto(userData.secondaryPhotoURL || "");
     setSoundEnabled(userData.soundEnabled ?? true);
+    setCardClosingDay(Number(userData.cardClosingDay) || 0);
+    setCardDueDay(Number(userData.cardDueDay) || 0);
+    setCardClosingInput(userData.cardClosingDay ? String(userData.cardClosingDay) : '');
+    setCardDueInput(userData.cardDueDay ? String(userData.cardDueDay) : '');
 
     // Limpa listener anterior
     unsubSugg();
@@ -912,6 +941,89 @@ const removeAttachment = async (e, transactionId) => {
             };
 
             // Funções de abertura de modais de edição/criação
+            /**
+             * Coloca cada parcela do cartão na fatura certa (data = vencimento da fatura)
+             * e marca como pagas as parcelas de faturas já vencidas.
+             * full = true recalcula tudo (usado ao salvar o fechamento/vencimento nos Ajustes).
+             */
+            const reconcileCardInvoices = async (full = false, closing = cardClosingDay, due = cardDueDay) => {
+                if (!user?.id || !(closing >= 1 && closing <= 31) || !(due >= 1 && due <= 31)) return 0;
+                if (cardSyncRunning.current) return 0;
+                cardSyncRunning.current = true;
+                try {
+                    const today = localDateStr(new Date());
+                    const groups = {};
+                    transactions.filter(isCardInstallment).forEach(t => {
+                        const k = groupKeyOf(t);
+                        (groups[k] = groups[k] || []).push(t);
+                    });
+                    const updates = [];
+                    Object.values(groups).forEach(parcels => {
+                        parcels.sort((a, b) => (a.currentInstallment || 0) - (b.currentInstallment || 0));
+                        const first = parcels[0];
+                        let purchaseISO = first.purchaseDate;
+                        if (!purchaseISO) {
+                            // Compras antigas: a 1ª parcela foi lançada na data da compra
+                            const d = addMonthsSafe(new Date(first.date), -((first.currentInstallment || 1) - 1));
+                            d.setHours(12, 0, 0, 0);
+                            purchaseISO = d.toISOString();
+                        }
+                        parcels.forEach(p => {
+                            const patch = {};
+                            let dueStr = (p.date || '').split('T')[0];
+                            if (full || !p.purchaseDate) {
+                                const dueISO = invoiceDueDate(purchaseISO, (p.currentInstallment || 1) - 1, closing, due).toISOString();
+                                if (dueISO.split('T')[0] !== dueStr) patch.date = dueISO;
+                                dueStr = dueISO.split('T')[0];
+                                if (p.purchaseDate !== purchaseISO) patch.purchaseDate = purchaseISO;
+                                const paid = dueStr < today;
+                                if (!!p.isPaid !== paid) patch.isPaid = paid;
+                                if (!!p.autoPaid !== paid) patch.autoPaid = paid;
+                            } else if (!p.autoPaid && dueStr < today) {
+                                // Fatura venceu: marca como paga (só uma vez, para respeitar ajustes manuais)
+                                if (!p.isPaid) patch.isPaid = true;
+                                patch.autoPaid = true;
+                            }
+                            if (Object.keys(patch).length) updates.push([p.id, patch]);
+                        });
+                    });
+                    for (let i = 0; i < updates.length; i += 400) {
+                        const batch = writeBatch(db);
+                        updates.slice(i, i + 400).forEach(([id, patch]) => batch.update(doc(db, "transactions", id), patch));
+                        await batch.commit();
+                    }
+                    return updates.length;
+                } catch (err) {
+                    console.error("Erro ao atualizar faturas do cartão:", err);
+                    return -1;
+                } finally {
+                    cardSyncRunning.current = false;
+                }
+            };
+
+            // Mantém as faturas em dia sempre que as transações carregam/mudam
+            useEffect(() => {
+                if (cardConfigured && transactions.length) reconcileCardInvoices(false);
+            }, [transactions, cardClosingDay, cardDueDay, user?.id]);
+
+            const saveCardSettings = async () => {
+                const closing = parseInt(cardClosingInput), due = parseInt(cardDueInput);
+                if (!(closing >= 1 && closing <= 31) || !(due >= 1 && due <= 31)) {
+                    alert("Informe dias entre 1 e 31 para o fechamento e o vencimento.");
+                    return;
+                }
+                setCardSaving(true);
+                try {
+                    const changed = await reconcileCardInvoices(true, closing, due);
+                    await setDoc(doc(db, "users", user.id), { cardClosingDay: closing, cardDueDay: due, updatedAt: serverTimestamp() }, { merge: true });
+                    alert(changed < 0 ? "Erro ao recalcular as faturas." : `Cartão salvo! ${changed} parcela(s) ajustada(s) para a fatura certa.`);
+                } catch (err) {
+                    alert("Erro ao salvar o cartão.");
+                } finally {
+                    setCardSaving(false);
+                }
+            };
+
             const openEdit = (tx) => {
                 setEditingId(tx.id);
                 setNewTx({
@@ -943,7 +1055,7 @@ const removeAttachment = async (e, transactionId) => {
                     amount: fmtMoney(first.totalValue || parcels.reduce((s, p) => s + (parseFloat(p.amount) || 0), 0)),
                     type: first.type || 'EXPENSE',
                     method: first.method || 'CREDITO',
-                    date: (first.date || new Date().toISOString()).split('T')[0],
+                    date: (first.purchaseDate || first.date || new Date().toISOString()).split('T')[0],
                     installments: first.totalInstallments || parcels.length,
                     isPaid: allPaid,
                     groupPaidInitial: allPaid,
@@ -966,8 +1078,12 @@ const removeAttachment = async (e, transactionId) => {
                 const baseDate = new Date(newTx.date + "T12:00:00");
                 const groupId = parcels[0].groupId || parcels[0].id;
                 const paidChanged = newTx.isPaid !== newTx.groupPaidInitial;
+                const useInvoice = cardConfigured && newTx.method === 'CREDITO' && newTx.type === 'EXPENSE' && count > 1;
+                const today = localDateStr(new Date());
                 const batch = writeBatch(db);
                 for (let i = 0; i < count; i++) {
+                    const pDate = useInvoice ? invoiceDueDate(baseDate.toISOString(), i, cardClosingDay, cardDueDay) : addMonthsSafe(baseDate, i);
+                    const autoPaid = useInvoice ? localDateStr(pDate) < today : newTx.isPaid;
                     const data = {
                         description: newTx.description,
                         type: newTx.type,
@@ -977,14 +1093,16 @@ const removeAttachment = async (e, transactionId) => {
                         currentInstallment: i + 1,
                         totalInstallments: count,
                         groupId,
-                        date: addMonthsSafe(baseDate, i).toISOString()
+                        date: pDate.toISOString(),
+                        ...(useInvoice ? { purchaseDate: baseDate.toISOString() } : {})
                     };
                     if (parcels[i]) {
                         batch.update(doc(db, "transactions", parcels[i].id), paidChanged ? { ...data, isPaid: newTx.isPaid } : data);
                     } else {
                         batch.set(doc(collection(db, "transactions")), {
                             ...data,
-                            isPaid: newTx.isPaid,
+                            isPaid: paidChanged ? newTx.isPaid : autoPaid,
+                            autoPaid: useInvoice ? autoPaid : false,
                             isSecondary: !!newTx.isSecondary,
                             installments: 1,
                             userId: user.id,
@@ -1067,8 +1185,10 @@ const removeAttachment = async (e, transactionId) => {
                         const values = splitInstallments(totalAmountInput, instCount);
                         const groupId = doc(collection(db, "transactions")).id;
 
+                        const today = localDateStr(new Date());
                         for (let i = 0; i < instCount; i++) {
-                            const pDate = addMonthsSafe(baseDate, i);
+                            const pDate = cardConfigured ? invoiceDueDate(baseDate.toISOString(), i, cardClosingDay, cardDueDay) : addMonthsSafe(baseDate, i);
+                            const invoicePaid = localDateStr(pDate) < today;
                             const newDocRef = doc(collection(db, "transactions"));
                             batch.set(newDocRef, {
                                 ...txData,
@@ -1078,6 +1198,7 @@ const removeAttachment = async (e, transactionId) => {
                                 totalInstallments: instCount,
                                 groupId,
                                 date: pDate.toISOString(),
+                                ...(cardConfigured ? { purchaseDate: baseDate.toISOString(), isPaid: invoicePaid, autoPaid: invoicePaid } : {}),
                                 userId: user.id,
                                 installments: 1,
                                 createdAt: serverTimestamp()
@@ -2097,7 +2218,7 @@ const automaticTips = useMemo(() => {
                                             <input type="text" inputMode="decimal" required placeholder="0,00" className="w-full p-3 bg-slate-800 border-0 rounded-xl ring-1 ring-slate-700" value=${newTx.amount} onInput=${e => setNewTx({...newTx, amount: e.target.value})} />
                                         </div>
                                         <div className="space-y-1">
-                                            <label className="text-[10px] font-bold text-slate-500 uppercase ml-1">${editingGroupKey ? 'Data da 1ª Parcela' : 'Data'}</label>
+                                            <label className="text-[10px] font-bold text-slate-500 uppercase ml-1">${editingGroupKey ? ((cardConfigured && newTx.method === 'CREDITO') ? 'Data da Compra' : 'Data da 1ª Parcela') : 'Data'}</label>
                                             <input type="date" required className="w-full p-3 bg-slate-800 border-0 rounded-xl ring-1 ring-slate-700" value=${newTx.date} onInput=${e => setNewTx({...newTx, date: e.target.value})} />
                                         </div>
                                     </div>
@@ -2127,6 +2248,11 @@ const automaticTips = useMemo(() => {
                                                 <p className="text-[10px] text-violet-400 font-bold ml-1 mt-1">
                                                     ${parseInt(newTx.installments)}x de R$ ${fmtMoney(splitInstallments(round2(parseMoney(newTx.amount)), parseInt(newTx.installments))[0])} (total R$ ${fmtMoney(parseMoney(newTx.amount))})
                                                 </p>
+                                                ${cardConfigured && newTx.method === 'CREDITO' && newTx.type === 'EXPENSE' && newTx.date ? html`
+                                                    <p className="text-[10px] text-slate-400 font-bold ml-1">
+                                                        1ª parcela na fatura que vence em ${invoiceDueDate(newTx.date + "T12:00:00", 0, cardClosingDay, cardDueDay).toLocaleDateString('pt-BR')}
+                                                    </p>
+                                                ` : ''}
                                             ` : ''}
                                         </div>
                                     `}
@@ -2647,6 +2773,36 @@ ${activeTab === 'transactions' ? html`
         <h3 className="text-lg font-black text-white text-center uppercase tracking-widest">Ajustes e Perfil</h3>
         
         <div className="space-y-6">
+
+            <div className="bg-slate-900 p-8 rounded-[2.5rem] border border-violet-500/30 space-y-5 shadow-xl">
+                <div className="flex items-center gap-4 border-b border-slate-800/50 pb-5">
+                    <div className="w-12 h-12 rounded-2xl bg-violet-500/15 flex items-center justify-center text-violet-400"><i className="fas fa-credit-card"></i></div>
+                    <div>
+                        <h4 className="text-sm font-black text-white uppercase tracking-wider">Cartão de Crédito</h4>
+                        <p className="text-[9px] text-slate-500 font-bold uppercase tracking-widest">Fatura das compras parceladas</p>
+                    </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-2">
+                        <label className="text-[9px] font-black text-slate-500 uppercase ml-1 tracking-widest">Dia do fechamento</label>
+                        <input type="number" min="1" max="31" placeholder="Ex.: 11" className="w-full p-4 bg-slate-800 border-0 rounded-2xl text-xs font-bold ring-1 ring-slate-700 outline-none focus:ring-violet-500 transition-all" value=${cardClosingInput} onInput=${e => setCardClosingInput(e.target.value)} />
+                    </div>
+                    <div className="space-y-2">
+                        <label className="text-[9px] font-black text-slate-500 uppercase ml-1 tracking-widest">Dia do vencimento</label>
+                        <input type="number" min="1" max="31" placeholder="Ex.: 20" className="w-full p-4 bg-slate-800 border-0 rounded-2xl text-xs font-bold ring-1 ring-slate-700 outline-none focus:ring-violet-500 transition-all" value=${cardDueInput} onInput=${e => setCardDueInput(e.target.value)} />
+                    </div>
+                </div>
+                <p className="text-[10px] text-slate-500 font-medium leading-relaxed">
+                    Cada parcela vai para o mês em que a fatura vence. Compras feitas a partir do dia do fechamento entram na fatura seguinte. Parcelas de faturas já vencidas ficam como pagas automaticamente.
+                </p>
+                <button
+                    disabled=${cardSaving}
+                    onClick=${saveCardSettings}
+                    className="w-full py-4 bg-violet-600 text-white font-black rounded-2xl text-[10px] uppercase tracking-[0.2em] shadow-lg shadow-violet-600/20 active:scale-95 hover:bg-violet-500 transition-all disabled:opacity-50"
+                >
+                    ${cardSaving ? 'Recalculando...' : 'Salvar e recalcular faturas'}
+                </button>
+            </div>
             
             <div className="bg-slate-900 p-8 rounded-[2.5rem] border border-slate-800 space-y-6 shadow-xl">
                 <div className="flex items-center gap-5 border-b border-slate-800/50 pb-6">
